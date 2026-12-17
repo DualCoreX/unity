@@ -91,6 +91,17 @@ class _PTZControllerState extends State<PTZController> {
   /// command twice and to know when a "stop" is needed.
   _PtzVector _lastSent = const _PtzVector();
 
+  /// Commands are sent one after the other. The server can take a moment to
+  /// talk to the camera (ONVIF), so a "stop" sent right after a "move" could
+  /// otherwise reach the camera first, leaving it moving forever.
+  Future<void> _queue = Future.value();
+
+  void _enqueue(Future<void> Function() task) {
+    _queue = _queue.then((_) => task()).catchError((Object error) {
+      debugPrint('PTZ command failed: $error');
+    });
+  }
+
   static final _upKeys = {LogicalKeyboardKey.arrowUp};
   static final _downKeys = {LogicalKeyboardKey.arrowDown};
   static final _leftKeys = {LogicalKeyboardKey.arrowLeft};
@@ -137,10 +148,13 @@ class _PTZControllerState extends State<PTZController> {
   @override
   void dispose() {
     if (!_lastSent.isIdle) {
-      API.instance.ptz(
-        device: widget.device,
-        movement: Movement.noMovement,
-        command: PTZCommand.stop,
+      final device = widget.device;
+      _enqueue(
+        () => API.instance.ptz(
+          device: device,
+          movement: Movement.noMovement,
+          command: PTZCommand.stop,
+        ),
       );
     }
     _focusNode.dispose();
@@ -170,7 +184,7 @@ class _PTZControllerState extends State<PTZController> {
   }
 
   /// Sends to the server whatever is needed to match the current input.
-  Future<void> _sync() async {
+  void _sync() {
     final target = _panelVector ?? _keyboardVector;
     if (target == _lastSent) return;
 
@@ -179,17 +193,25 @@ class _PTZControllerState extends State<PTZController> {
 
     if (target.isIdle) {
       if (previous.isIdle) return;
-      const cmd = PTZControllerCommand(command: PTZCommand.stop);
-      if (mounted) setState(() => commands.add(cmd));
-      await API.instance.ptz(
-        device: widget.device,
-        movement: Movement.noMovement,
-        command: PTZCommand.stop,
-      );
-      if (mounted) setState(() => commands.remove(cmd));
+      _enqueue(_sendStop);
       return;
     }
 
+    _enqueue(() => _sendMove(target));
+  }
+
+  Future<void> _sendStop() async {
+    const cmd = PTZControllerCommand(command: PTZCommand.stop);
+    if (mounted) setState(() => commands.add(cmd));
+    await API.instance.ptz(
+      device: widget.device,
+      movement: Movement.noMovement,
+      command: PTZCommand.stop,
+    );
+    if (mounted) setState(() => commands.remove(cmd));
+  }
+
+  Future<void> _sendMove(_PtzVector target) async {
     final cmd = PTZControllerCommand(movement: target.asMovement);
     if (mounted) setState(() => commands.add(cmd));
     await API.instance.ptzMove(
@@ -260,17 +282,10 @@ class _PTZControllerState extends State<PTZController> {
         onPointerDown: (_) => _focusNode.requestFocus(),
         child: HoverButton(
           onPressed: () {},
-          onTapUp: () async {
+          onTapUp: () {
             debugPrint('stopping');
-            const cmd = PTZControllerCommand(command: PTZCommand.stop);
-            setState(() => commands.add(cmd));
-            await API.instance.ptz(
-              device: widget.device,
-              movement: Movement.noMovement,
-              command: PTZCommand.stop,
-            );
             _lastSent = const _PtzVector();
-            if (mounted) setState(() => commands.remove(cmd));
+            _enqueue(_sendStop);
           },
           onVerticalDragUpdate: (d) async {
             if (lock) return;
@@ -281,18 +296,24 @@ class _PTZControllerState extends State<PTZController> {
 
               const cmd = PTZControllerCommand(movement: Movement.moveNorth);
               setState(() => commands.add(cmd));
-              await API.instance.ptz(
-                device: widget.device,
-                movement: Movement.moveNorth,
+              _lastSent = _PtzVector.dragging;
+              _enqueue(
+                () => API.instance.ptz(
+                  device: widget.device,
+                  movement: Movement.moveNorth,
+                ),
               );
               if (mounted) setState(() => commands.remove(cmd));
             } else {
               debugPrint('moving down ${d.delta.dy}');
               const cmd = PTZControllerCommand(movement: Movement.moveSouth);
               setState(() => commands.add(cmd));
-              await API.instance.ptz(
-                device: widget.device,
-                movement: Movement.moveSouth,
+              _lastSent = _PtzVector.dragging;
+              _enqueue(
+                () => API.instance.ptz(
+                  device: widget.device,
+                  movement: Movement.moveSouth,
+                ),
               );
               if (mounted) setState(() => commands.remove(cmd));
             }
@@ -306,18 +327,24 @@ class _PTZControllerState extends State<PTZController> {
               debugPrint('moving left ${d.delta.dx}');
               const cmd = PTZControllerCommand(movement: Movement.moveWest);
               setState(() => commands.add(cmd));
-              await API.instance.ptz(
-                device: widget.device,
-                movement: Movement.moveWest,
+              _lastSent = _PtzVector.dragging;
+              _enqueue(
+                () => API.instance.ptz(
+                  device: widget.device,
+                  movement: Movement.moveWest,
+                ),
               );
               if (mounted) setState(() => commands.remove(cmd));
             } else {
               debugPrint('moving right ${d.delta.dx}');
               const cmd = PTZControllerCommand(movement: Movement.moveEast);
               setState(() => commands.add(cmd));
-              await API.instance.ptz(
-                device: widget.device,
-                movement: Movement.moveEast,
+              _lastSent = _PtzVector.dragging;
+              _enqueue(
+                () => API.instance.ptz(
+                  device: widget.device,
+                  movement: Movement.moveEast,
+                ),
               );
               if (mounted) setState(() => commands.remove(cmd));
             }
@@ -335,18 +362,24 @@ class _PTZControllerState extends State<PTZController> {
               debugPrint('zooming up');
               const cmd = PTZControllerCommand(movement: Movement.moveTele);
               setState(() => commands.add(cmd));
-              await API.instance.ptz(
-                device: widget.device,
-                movement: Movement.moveTele,
+              _lastSent = _PtzVector.dragging;
+              _enqueue(
+                () => API.instance.ptz(
+                  device: widget.device,
+                  movement: Movement.moveTele,
+                ),
               );
               if (mounted) setState(() => commands.remove(cmd));
             } else {
               debugPrint('zooming down');
               const cmd = PTZControllerCommand(movement: Movement.moveWide);
               setState(() => commands.add(cmd));
-              await API.instance.ptz(
-                device: widget.device,
-                movement: Movement.moveWide,
+              _lastSent = _PtzVector.dragging;
+              _enqueue(
+                () => API.instance.ptz(
+                  device: widget.device,
+                  movement: Movement.moveWide,
+                ),
               );
               if (mounted) setState(() => commands.remove(cmd));
             }
@@ -410,6 +443,10 @@ class _PtzVector {
   final String? zoom;
 
   const _PtzVector({this.pan, this.tilt, this.zoom});
+
+  /// Marks that the camera is moving because of a mouse/touch drag, so the
+  /// next keyboard or panel release knows a "stop" is needed.
+  static const dragging = _PtzVector(zoom: 'drag');
 
   bool get isIdle => pan == null && tilt == null && zoom == null;
 
