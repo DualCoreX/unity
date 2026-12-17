@@ -165,6 +165,7 @@ class __MobileLivePlayerState extends State<_MobileLivePlayer> {
         child: PTZController(
           device: widget.device,
           enabled: !overlay && ptzEnabled,
+          onExit: () => setState(() => ptzEnabled = false),
           builder: (context, commands, constraints) {
             return UnityVideoView(
               heroTag: widget.device.streamURL,
@@ -379,6 +380,7 @@ class __DesktopLivePlayerState extends State<_DesktopLivePlayer> {
       child: PTZController(
         device: widget.device,
         enabled: ptzEnabled,
+        onExit: () => setState(() => ptzEnabled = false),
         builder: (context, commands, constraints) {
           final states = HoverButton.of(context).states;
           final view = UnityVideoView(

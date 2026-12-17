@@ -127,6 +127,56 @@ extension PtzApiExtension on API {
     return false;
   }
 
+  /// Sends a single "move" command that can combine pan, tilt and zoom.
+  ///
+  /// This allows diagonal movements (pan + tilt at the same time), which the
+  /// [ptz] method can not express with a single [Movement].
+  ///
+  /// * [pan] is `'l'` (left) or `'r'` (right).
+  /// * [tilt] is `'u'` (up) or `'d'` (down).
+  /// * [zoom] is `'t'` (tight / zoom in) or `'w'` (wide / zoom out).
+  Future<bool> ptzMove({
+    required Device device,
+    String? pan,
+    String? tilt,
+    String? zoom,
+    int panSpeed = 1,
+    int tiltSpeed = 1,
+    int duration = 250,
+  }) async {
+    if (!device.hasPTZ) return false;
+    if (pan == null && tilt == null && zoom == null) return false;
+
+    final server = device.server;
+
+    final url = Uri.https('${server.ip}:${server.port}', '/media/ptz.php', {
+      'id': '${device.id}',
+      'command': PTZCommand.move.name,
+      if (pan != null) 'pan': pan,
+      if (tilt != null) 'tilt': tilt,
+      if (zoom != null) 'zoom': zoom,
+      if (panSpeed > 0) 'panspeed': '$panSpeed',
+      if (tiltSpeed > 0) 'tiltspeed': '$tiltSpeed',
+      if (duration >= -1) 'duration': '$duration',
+    });
+
+    debugPrint(sanitizeSensitiveData(url.toString()));
+
+    final response = await API.client.get(
+      url,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        if (server.cookie != null) API.cookieHeader: server.cookie!,
+        ...server.headers,
+      },
+    );
+
+    debugPrint('move(pan: $pan, tilt: $tilt, zoom: $zoom) '
+        '${response.statusCode}');
+
+    return response.statusCode == 200;
+  }
+
   /// * <https://bluecherry-apps.readthedocs.io/en/latest/development.html#controlling-ptz-cameras>
   Future<bool> presets({
     required Device device,

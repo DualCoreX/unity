@@ -137,6 +137,7 @@ class _DesktopTileViewportState extends State<DesktopTileViewport> {
     Widget foreground = PTZController(
       enabled: ptzEnabled,
       device: widget.device,
+      onExit: () => setState(() => ptzEnabled = false),
       builder: (context, commands, constraints) {
         final states = HoverButton.of(context).states;
 
