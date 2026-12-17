@@ -219,6 +219,10 @@ class _PTZControllerState extends State<PTZController> {
       pan: target.pan,
       tilt: target.tilt,
       zoom: target.zoom,
+      // 0 = keep moving until a "stop" is sent (when the key or button is
+      // released). Any positive value makes the server stop by itself after
+      // that many milliseconds.
+      duration: 0,
     );
     if (mounted) setState(() => commands.remove(cmd));
   }
