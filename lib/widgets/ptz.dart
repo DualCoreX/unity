@@ -17,6 +17,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+import 'dart:async';
+
 import 'package:bluecherry_client/api/api.dart';
 import 'package:bluecherry_client/l10n/generated/app_localizations.dart';
 import 'package:bluecherry_client/models/device.dart';
@@ -74,9 +76,6 @@ class PTZController extends StatefulWidget {
 }
 
 class _PTZControllerState extends State<PTZController> {
-  /// This ensures the commands will be sent only once.
-  bool lock = false;
-
   List<PTZControllerCommand> commands = [];
 
   final FocusNode _focusNode = FocusNode(debugLabel: 'PTZController');
@@ -87,19 +86,46 @@ class _PTZControllerState extends State<PTZController> {
   /// Direction currently requested by the on-screen panel, if any.
   _PtzVector? _panelVector;
 
-  /// The last vector sent to the server. Used to avoid sending the same
-  /// command twice and to know when a "stop" is needed.
-  _PtzVector _lastSent = const _PtzVector();
+  /// Direction currently requested (panel or keyboard).
+  _PtzVector _target = const _PtzVector();
 
-  /// Commands are sent one after the other. The server can take a moment to
-  /// talk to the camera (ONVIF), so a "stop" sent right after a "move" could
-  /// otherwise reach the camera first, leaving it moving forever.
+  /// Started when a button/key is pressed. If it is released before this
+  /// fires, the press is a "click" and the camera only moves a small step.
+  Timer? _holdTimer;
+
+  /// While a button/key is held, the move command is sent again
+  /// periodically. Every move carries a short timeout on the camera, so if
+  /// the "stop" is ever lost (network, focus change...) the camera stops by
+  /// itself instead of turning forever.
+  Timer? _heartbeat;
+
+  /// Whether a continuous move is in progress.
+  bool _moving = false;
+
+  /// How long a press must last to become a continuous move.
+  static const _holdThreshold = Duration(milliseconds: 220);
+  static const _heartbeatEvery = Duration(milliseconds: 400);
+
+  /// Speeds (0..1).
+  static const _holdSpeed = 0.5;
+  static const _zoomSpeed = 0.5;
+  static const _stepSpeed = 0.3;
+  static const _stepMs = 250;
+  static const _zoomStepMs = 300;
+
+  /// Commands are sent one after the other so a "stop" can never reach the
+  /// camera before the "move" it is meant to stop.
   Future<void> _queue = Future.value();
+  int _pending = 0;
 
   void _enqueue(Future<void> Function() task) {
-    _queue = _queue.then((_) => task()).catchError((Object error) {
-      debugPrint('PTZ command failed: $error');
-    });
+    _pending++;
+    _queue = _queue
+        .then((_) => task())
+        .catchError((Object error) {
+          debugPrint('PTZ command failed: $error');
+        })
+        .whenComplete(() => _pending--);
   }
 
   static final _upKeys = {LogicalKeyboardKey.arrowUp};
@@ -139,23 +165,17 @@ class _PTZControllerState extends State<PTZController> {
     if (widget.enabled && !oldWidget.enabled) {
       _requestFocusSoon();
     } else if (!widget.enabled && oldWidget.enabled) {
-      _pressedKeys.clear();
-      _panelVector = null;
-      _sync();
+      _releaseAll();
     }
   }
 
   @override
   void dispose() {
-    if (!_lastSent.isIdle) {
+    _holdTimer?.cancel();
+    _heartbeat?.cancel();
+    if (_moving) {
       final device = widget.device;
-      _enqueue(
-        () => API.instance.ptz(
-          device: device,
-          movement: Movement.noMovement,
-          command: PTZCommand.stop,
-        ),
-      );
+      _enqueue(() => API.instance.ptzx(device: device, action: 'stop'));
     }
     _focusNode.dispose();
     super.dispose();
@@ -165,6 +185,15 @@ class _PTZControllerState extends State<PTZController> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && widget.enabled) _focusNode.requestFocus();
     });
+  }
+
+  /// Stops everything: used when the tile loses focus or PTZ is disabled, so
+  /// a key released while the window was not focused never leaves the camera
+  /// moving.
+  void _releaseAll() {
+    _pressedKeys.clear();
+    _panelVector = null;
+    _sync();
   }
 
   /// Builds the direction requested by the keyboard.
@@ -183,46 +212,66 @@ class _PTZControllerState extends State<PTZController> {
     );
   }
 
-  /// Sends to the server whatever is needed to match the current input.
+  /// Reacts to a change in the requested direction.
   void _sync() {
     final target = _panelVector ?? _keyboardVector;
-    if (target == _lastSent) return;
-
-    final previous = _lastSent;
-    _lastSent = target;
+    final previous = _target;
+    if (target == previous) return;
+    _target = target;
 
     if (target.isIdle) {
-      if (previous.isIdle) return;
-      _enqueue(_sendStop);
+      if (_holdTimer?.isActive ?? false) {
+        // Released quickly: a click. Move just a little.
+        _holdTimer!.cancel();
+        _holdTimer = null;
+        _enqueue(() => _send('step', previous));
+      } else if (_moving) {
+        _moving = false;
+        _heartbeat?.cancel();
+        _heartbeat = null;
+        _enqueue(() => _send('stop', const _PtzVector()));
+      }
       return;
     }
 
-    _enqueue(() => _sendMove(target));
+    if (_moving) {
+      // Direction changed while moving.
+      _enqueue(() => _send('move', target));
+    } else if (!(_holdTimer?.isActive ?? false)) {
+      _holdTimer = Timer(_holdThreshold, () {
+        _holdTimer = null;
+        if (!mounted || _target.isIdle) return;
+        _moving = true;
+        _enqueue(() => _send('move', _target));
+        _heartbeat = Timer.periodic(_heartbeatEvery, (_) {
+          if (!mounted || !_moving) return;
+          // Do not pile up requests if the server is slow.
+          if (_pending == 0) _enqueue(() => _send('move', _target));
+        });
+      });
+    }
   }
 
-  Future<void> _sendStop() async {
-    const cmd = PTZControllerCommand(command: PTZCommand.stop);
-    if (mounted) setState(() => commands.add(cmd));
-    await API.instance.ptz(
-      device: widget.device,
-      movement: Movement.noMovement,
-      command: PTZCommand.stop,
-    );
-    if (mounted) setState(() => commands.remove(cmd));
-  }
+  Future<void> _send(String action, _PtzVector v) async {
+    final step = action == 'step';
+    final speed = step ? _stepSpeed : _holdSpeed;
+    final x = v.pan == null ? 0.0 : (v.pan == 'r' ? speed : -speed);
+    final y = v.tilt == null ? 0.0 : (v.tilt == 'u' ? speed : -speed);
+    final z = v.zoom == null ? 0.0 : (v.zoom == 't' ? _zoomSpeed : -_zoomSpeed);
 
-  Future<void> _sendMove(_PtzVector target) async {
-    final cmd = PTZControllerCommand(movement: target.asMovement);
+    final cmd =
+        action == 'stop'
+            ? const PTZControllerCommand(command: PTZCommand.stop)
+            : PTZControllerCommand(movement: v.asMovement);
     if (mounted) setState(() => commands.add(cmd));
-    await API.instance.ptzMove(
+    await API.instance.ptzx(
       device: widget.device,
-      pan: target.pan,
-      tilt: target.tilt,
-      zoom: target.zoom,
-      // 0 = keep moving until a "stop" is sent (when the key or button is
-      // released). Any positive value makes the server stop by itself after
-      // that many milliseconds.
-      duration: 0,
+      action: action,
+      x: x,
+      y: y,
+      z: z,
+      ms: v.zoom != null ? _zoomStepMs : _stepMs,
+      timeout: 1.0,
     );
     if (mounted) setState(() => commands.remove(cmd));
   }
@@ -245,8 +294,7 @@ class _PTZControllerState extends State<PTZController> {
       _pressedKeys.remove(key);
       _sync();
     }
-    // Key repeats are ignored: the camera keeps moving until the key is
-    // released.
+    // Key repeats are ignored.
     return KeyEventResult.handled;
   }
 
@@ -281,153 +329,48 @@ class _PTZControllerState extends State<PTZController> {
       focusNode: _focusNode,
       autofocus: true,
       onKeyEvent: _onKeyEvent,
+      onFocusChange: (focused) {
+        if (!focused) _releaseAll();
+      },
       child: Listener(
         behavior: HitTestBehavior.translucent,
         onPointerDown: (_) => _focusNode.requestFocus(),
-        child: HoverButton(
-          onPressed: () {},
-          onTapUp: () {
-            debugPrint('stopping');
-            _lastSent = const _PtzVector();
-            _enqueue(_sendStop);
-          },
-          onVerticalDragUpdate: (d) async {
-            if (lock) return;
-            lock = true;
-
-            if (d.delta.dy < 0) {
-              debugPrint('moving up ${d.delta.dy}');
-
-              const cmd = PTZControllerCommand(movement: Movement.moveNorth);
-              setState(() => commands.add(cmd));
-              _lastSent = _PtzVector.dragging;
-              _enqueue(
-                () => API.instance.ptz(
-                  device: widget.device,
-                  movement: Movement.moveNorth,
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  return widget.builder(context, commands, constraints);
+                },
+              ),
+            ),
+            if (widget.showPanel)
+              Positioned.fill(
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    // On small tiles the panel would cover the whole video;
+                    // the keyboard still works there.
+                    if (constraints.maxHeight < 230 ||
+                        constraints.maxWidth < 220) {
+                      return const SizedBox.shrink();
+                    }
+                    return Stack(
+                      children: [
+                        PositionedDirectional(
+                          start: 12.0,
+                          bottom: 48.0,
+                          child: _PTZPanel(
+                            onPress: _onPanelPress,
+                            onRelease: _onPanelRelease,
+                            onClose: widget.onExit,
+                          ),
+                        ),
+                      ],
+                    );
+                  },
                 ),
-              );
-              if (mounted) setState(() => commands.remove(cmd));
-            } else {
-              debugPrint('moving down ${d.delta.dy}');
-              const cmd = PTZControllerCommand(movement: Movement.moveSouth);
-              setState(() => commands.add(cmd));
-              _lastSent = _PtzVector.dragging;
-              _enqueue(
-                () => API.instance.ptz(
-                  device: widget.device,
-                  movement: Movement.moveSouth,
-                ),
-              );
-              if (mounted) setState(() => commands.remove(cmd));
-            }
-          },
-          onVerticalDragEnd: (_) => lock = false,
-          onHorizontalDragUpdate: (d) async {
-            if (lock) return;
-            lock = true;
-
-            if (d.delta.dx < 0) {
-              debugPrint('moving left ${d.delta.dx}');
-              const cmd = PTZControllerCommand(movement: Movement.moveWest);
-              setState(() => commands.add(cmd));
-              _lastSent = _PtzVector.dragging;
-              _enqueue(
-                () => API.instance.ptz(
-                  device: widget.device,
-                  movement: Movement.moveWest,
-                ),
-              );
-              if (mounted) setState(() => commands.remove(cmd));
-            } else {
-              debugPrint('moving right ${d.delta.dx}');
-              const cmd = PTZControllerCommand(movement: Movement.moveEast);
-              setState(() => commands.add(cmd));
-              _lastSent = _PtzVector.dragging;
-              _enqueue(
-                () => API.instance.ptz(
-                  device: widget.device,
-                  movement: Movement.moveEast,
-                ),
-              );
-              if (mounted) setState(() => commands.remove(cmd));
-            }
-          },
-          onHorizontalDragEnd: (_) => lock = false,
-          onScaleUpdate: (details) async {
-            if (lock ||
-                details.scale.isNegative ||
-                details.scale.toString().runes.last.isEven) {
-              return;
-            }
-            lock = true;
-
-            if (details.scale > 1.0) {
-              debugPrint('zooming up');
-              const cmd = PTZControllerCommand(movement: Movement.moveTele);
-              setState(() => commands.add(cmd));
-              _lastSent = _PtzVector.dragging;
-              _enqueue(
-                () => API.instance.ptz(
-                  device: widget.device,
-                  movement: Movement.moveTele,
-                ),
-              );
-              if (mounted) setState(() => commands.remove(cmd));
-            } else {
-              debugPrint('zooming down');
-              const cmd = PTZControllerCommand(movement: Movement.moveWide);
-              setState(() => commands.add(cmd));
-              _lastSent = _PtzVector.dragging;
-              _enqueue(
-                () => API.instance.ptz(
-                  device: widget.device,
-                  movement: Movement.moveWide,
-                ),
-              );
-              if (mounted) setState(() => commands.remove(cmd));
-            }
-          },
-          onScaleEnd: (_) => lock = false,
-          builder: (context, states) {
-            return Stack(
-              children: [
-                Positioned.fill(
-                  child: LayoutBuilder(
-                    builder: (context, constraints) {
-                      return widget.builder(context, commands, constraints);
-                    },
-                  ),
-                ),
-                if (widget.showPanel)
-                  Positioned.fill(
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        // On small tiles the panel would cover the whole
-                        // video; the keyboard still works there.
-                        if (constraints.maxHeight < 230 ||
-                            constraints.maxWidth < 220) {
-                          return const SizedBox.shrink();
-                        }
-                        return Stack(
-                          children: [
-                            PositionedDirectional(
-                              start: 12.0,
-                              bottom: 48.0,
-                              child: _PTZPanel(
-                                onPress: _onPanelPress,
-                                onRelease: _onPanelRelease,
-                                onClose: widget.onExit,
-                              ),
-                            ),
-                          ],
-                        );
-                      },
-                    ),
-                  ),
-              ],
-            );
-          },
+              ),
+          ],
         ),
       ),
     );
@@ -447,10 +390,6 @@ class _PtzVector {
   final String? zoom;
 
   const _PtzVector({this.pan, this.tilt, this.zoom});
-
-  /// Marks that the camera is moving because of a mouse/touch drag, so the
-  /// next keyboard or panel release knows a "stop" is needed.
-  static const dragging = _PtzVector(zoom: 'drag');
 
   bool get isIdle => pan == null && tilt == null && zoom == null;
 
@@ -592,7 +531,7 @@ class _PTZPanel extends StatelessWidget {
             ),
             const SizedBox(height: 4.0),
             const Text(
-              'Flechas: mover · +/−: zoom · Esc: salir',
+              'Clic: paso corto · Mantener: mover · Esc: salir',
               style: TextStyle(color: Colors.white70, fontSize: 10.0),
             ),
           ],

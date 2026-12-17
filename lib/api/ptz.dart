@@ -177,6 +177,87 @@ extension PtzApiExtension on API {
     return response.statusCode == 200;
   }
 
+
+  /// Servers that do not have the fast PTZ endpoint (`/media/ptzx.php`).
+  static final Set<String> _serversWithoutPtzx = {};
+
+  /// Fast PTZ control through `/media/ptzx.php` (a small server add-on that
+  /// caches the ONVIF profile, adds a safety timeout to every move and can do
+  /// short "steps"). Falls back to the standard `/media/ptz.php` API when the
+  /// server does not have it.
+  ///
+  /// * [action]: `move` (continuous, auto-stops after [timeout] seconds unless
+  ///   sent again), `stop`, or `step` (moves for [ms] milliseconds and stops).
+  /// * [x], [y], [z]: velocities from -1 to 1 (right/up/zoom-in are positive).
+  Future<bool> ptzx({
+    required Device device,
+    required String action,
+    double x = 0,
+    double y = 0,
+    double z = 0,
+    int ms = 200,
+    double timeout = 1.0,
+  }) async {
+    if (!device.hasPTZ) return false;
+    final server = device.server;
+    final serverKey = '${server.ip}:${server.port}';
+
+    if (!_serversWithoutPtzx.contains(serverKey)) {
+      final url = Uri.https(serverKey, '/media/ptzx.php', {
+        'id': '${device.id}',
+        'action': action,
+        'x': x.toStringAsFixed(2),
+        'y': y.toStringAsFixed(2),
+        'z': z.toStringAsFixed(2),
+        'ms': '$ms',
+        'timeout': timeout.toStringAsFixed(1),
+      });
+      try {
+        final response = await API.client
+            .get(
+              url,
+              headers: {
+                if (server.cookie != null) API.cookieHeader: server.cookie!,
+                ...server.headers,
+              },
+            )
+            .timeout(const Duration(seconds: 8));
+        debugPrint('ptzx $action x=$x y=$y z=$z -> ${response.statusCode}');
+        if (response.statusCode == 200 &&
+            response.body.trimLeft().startsWith('{')) {
+          return response.body.contains('"ok":true');
+        }
+        if (response.statusCode == 404 ||
+            !response.body.trimLeft().startsWith('{')) {
+          _serversWithoutPtzx.add(serverKey);
+        } else {
+          return false;
+        }
+      } catch (error) {
+        debugPrint('ptzx error: $error');
+        return false;
+      }
+    }
+
+    // Fallback: standard Bluecherry API.
+    String? dir(double v, String neg, String pos) =>
+        v == 0 ? null : (v < 0 ? neg : pos);
+    if (action == 'stop') {
+      return ptz(
+        device: device,
+        movement: Movement.noMovement,
+        command: PTZCommand.stop,
+      );
+    }
+    return ptzMove(
+      device: device,
+      pan: dir(x, 'l', 'r'),
+      tilt: dir(y, 'd', 'u'),
+      zoom: dir(z, 'w', 't'),
+      duration: action == 'step' ? ms : 0,
+    );
+  }
+
   /// * <https://bluecherry-apps.readthedocs.io/en/latest/development.html#controlling-ptz-cameras>
   Future<bool> presets({
     required Device device,
