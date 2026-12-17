@@ -284,6 +284,14 @@ jobs:
 
       - run: cp installer\Output\bluecherry-windows-setup.exe bluecherry-windows-setup.exe
 
+      # Also keep the installer as a workflow artifact, so it can be downloaded
+      # from the Actions run even if the fork's token can not create releases.
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bluecherry-windows-setup
+          path: bluecherry-windows-setup.exe
+
       - name: Release
         # https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#example-using-contexts
         if: ${{ github.event_name == 'push' }}
