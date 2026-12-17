@@ -192,6 +192,43 @@ class ServerEntry extends StatelessWidget {
 
     final isCollapsed = view.isServerCollapsed(server);
 
+    Widget buildTile(Device device) {
+          final selected = view.currentLayout.devices.contains(device);
+
+          final tile = DeviceSelectorTile(
+            device: device,
+            selected: selected,
+          );
+          if (selected || !device.status) return tile;
+
+          final isBlocked =
+              view.currentLayout.type == DesktopLayoutType.singleView &&
+              view.currentLayout.devices.isNotEmpty;
+
+          return Draggable<Device>(
+            data: device,
+            feedback: Card(
+              child: SizedBox(
+                height: kDeviceSelectorTileHeight,
+                width: kSidebarConstraints.maxWidth,
+                child: Row(
+                  children: [
+                    Expanded(child: tile),
+                    if (isBlocked)
+                      Icon(
+                        Icons.block,
+                        color: theme.colorScheme.error,
+                        size: 18.0,
+                      ),
+                    const SizedBox(width: 16.0),
+                  ],
+                ),
+              ),
+            ),
+            child: tile,
+          );
+}
+
     return MultiSliver(
       pushPinnedChildren: true,
       children: [
@@ -292,46 +329,62 @@ class ServerEntry extends StatelessWidget {
           ),
         ),
         if (server.online && !isLoading && !isCollapsed)
-          SliverList.builder(
-            itemCount: devices.length,
-            itemBuilder: (context, index) {
-              final device = devices.elementAt(index);
-              final selected = view.currentLayout.devices.contains(device);
-
-              final tile = DeviceSelectorTile(
-                device: device,
-                selected: selected,
-              );
-              if (selected || !device.status) return tile;
-
-              final isBlocked =
-                  view.currentLayout.type == DesktopLayoutType.singleView &&
-                  view.currentLayout.devices.isNotEmpty;
-
-              return Draggable<Device>(
-                data: device,
-                feedback: Card(
-                  child: SizedBox(
-                    height: kDeviceSelectorTileHeight,
-                    width: kSidebarConstraints.maxWidth,
-                    child: Row(
-                      children: [
-                        Expanded(child: tile),
-                        if (isBlocked)
-                          Icon(
-                            Icons.block,
-                            color: theme.colorScheme.error,
-                            size: 18.0,
-                          ),
-                        const SizedBox(width: 16.0),
-                      ],
-                    ),
-                  ),
+          ...() {
+            // Agrupa por el prefijo "[Grupo] " del nombre de la camara.
+            final groups = <String?, List<Device>>{};
+            for (final d in devices) {
+              groups.putIfAbsent(deviceGroupOf(d.name), () => []).add(d);
+            }
+            if (groups.length == 1 && groups.keys.first == null) {
+              return [
+                SliverList.builder(
+                  itemCount: devices.length,
+                  itemBuilder: (context, index) => buildTile(devices[index]),
                 ),
-                child: tile,
-              );
-            },
-          ),
+              ];
+            }
+            final keys =
+                groups.keys.toList()..sort((a, b) {
+                  if (a == null) return -1;
+                  if (b == null) return 1;
+                  return a.toLowerCase().compareTo(b.toLowerCase());
+                });
+            return [
+              for (final key in keys)
+                ValueListenableBuilder<Set<String>>(
+                  valueListenable: collapsedDeviceGroups,
+                  builder: (context, collapsed, _) {
+                    final groupDevices = groups[key]!;
+                    final groupId = '${server.id}/$key';
+                    final groupCollapsed = collapsed.contains(groupId);
+                    return MultiSliver(
+                      children: [
+                        if (key != null)
+                          SliverToBoxAdapter(
+                            child: _DeviceGroupHeader(
+                              name: key,
+                              devices: groupDevices,
+                              collapsed: groupCollapsed,
+                              onToggle: () {
+                                final next = {...collapsed};
+                                if (!next.remove(groupId)) next.add(groupId);
+                                collapsedDeviceGroups.value = next;
+                              },
+                            ),
+                          ),
+                        if (key == null || !groupCollapsed)
+                          SliverList.builder(
+                            itemCount: groupDevices.length,
+                            itemBuilder:
+                                (context, index) =>
+                                    buildTile(groupDevices[index]),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+            ];
+          }(),
       ],
     );
   }
@@ -431,7 +484,7 @@ class _DeviceSelectorTileState extends State<DeviceSelectorTile> {
                 ),
                 Expanded(
                   child: AutoSizeText(
-                    widget.device.name.uppercaseFirst,
+                    deviceNameWithoutGroup(widget.device.name).uppercaseFirst,
                     maxLines: 1,
                     style: theme.textTheme.titleMedium!.copyWith(
                       color:
@@ -624,6 +677,112 @@ class CollapsedSidebar extends StatelessWidget {
                 '${view.currentLayout.devices.length}',
                 style: TextStyle(color: theme.colorScheme.onPrimaryContainer),
               ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Grupos colapsados en la barra lateral (id: "servidor/grupo").
+final collapsedDeviceGroups = ValueNotifier<Set<String>>({});
+
+final _deviceGroupRegExp = RegExp(r'^\s*\[([^\]]+)\]\s*(.*)$');
+
+/// Devuelve el grupo de una camara si su nombre empieza con "[Grupo] ".
+String? deviceGroupOf(String name) =>
+    _deviceGroupRegExp.firstMatch(name)?.group(1)?.trim();
+
+/// Devuelve el nombre de la camara sin el prefijo "[Grupo] ".
+String deviceNameWithoutGroup(String name) {
+  final match = _deviceGroupRegExp.firstMatch(name);
+  if (match == null) return name;
+  final rest = match.group(2)!.trim();
+  return rest.isEmpty ? name : rest;
+}
+
+class _DeviceGroupHeader extends StatelessWidget {
+  final String name;
+  final List<Device> devices;
+  final bool collapsed;
+  final VoidCallback onToggle;
+
+  const _DeviceGroupHeader({
+    required this.name,
+    required this.devices,
+    required this.collapsed,
+    required this.onToggle,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final view = context.watch<LayoutsProvider>();
+    final online = devices.where((d) => d.status).toList();
+    final isAllInView =
+        online.isNotEmpty &&
+        online.every((d) => view.currentLayout.devices.contains(d));
+    final locked = view.isLayoutLocked(view.currentLayout);
+
+    return InkWell(
+      onTap: onToggle,
+      child: Container(
+        height: kDeviceSelectorTileHeight + 4.0,
+        padding: const EdgeInsetsDirectional.only(start: 12.0, end: 4.0),
+        color: theme.colorScheme.primary.withValues(alpha: 0.08),
+        child: Row(
+          children: [
+            AnimatedRotation(
+              turns: collapsed ? 0.0 : 0.25,
+              duration: const Duration(milliseconds: 150),
+              child: const Icon(Icons.chevron_right, size: 18.0),
+            ),
+            const SizedBox(width: 4.0),
+            const Icon(Icons.folder_outlined, size: 16.0),
+            const SizedBox(width: 6.0),
+            Expanded(
+              child: Text(
+                name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+            Text(
+              '${online.length}/${devices.length}',
+              style: theme.textTheme.labelSmall,
+            ),
+            IconButton(
+              iconSize: 18.0,
+              visualDensity: VisualDensity.compact,
+              tooltip:
+                  isAllInView
+                      ? 'Quitar el grupo de la vista'
+                      : 'Agregar el grupo a la vista',
+              icon: Icon(
+                locked
+                    ? Icons.lock
+                    : isAllInView
+                    ? Icons.playlist_remove
+                    : Icons.playlist_add,
+              ),
+              onPressed:
+                  locked || online.isEmpty
+                      ? null
+                      : () {
+                        if (isAllInView) {
+                          view.removeDevicesFromCurrentLayout(online);
+                        } else {
+                          for (final d in online) {
+                            if (!view.currentLayout.devices.contains(d)) {
+                              view.add(d);
+                            }
+                          }
+                        }
+                      },
             ),
           ],
         ),
