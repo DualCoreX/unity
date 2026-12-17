@@ -335,7 +335,13 @@ class _PTZControllerState extends State<PTZController> {
       child: Listener(
         behavior: HitTestBehavior.translucent,
         onPointerDown: (_) => _focusNode.requestFocus(),
-        child: Stack(
+        // The tile builder reads HoverButton.of(context) (to show the camera
+        // name on hover), so it must stay inside a HoverButton.
+        child: HoverButton(
+          forceEnabled: true,
+          hitTestBehavior: HitTestBehavior.deferToChild,
+          listenTo: const {ButtonStates.hovering},
+          builder: (context, _) => Stack(
           children: [
             Positioned.fill(
               child: LayoutBuilder(
@@ -371,6 +377,7 @@ class _PTZControllerState extends State<PTZController> {
                 ),
               ),
           ],
+        ),
         ),
       ),
     );
